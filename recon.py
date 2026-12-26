@@ -55,12 +55,13 @@ def cudarenorm(params, k, knorm):
     #      = 2 * cx * MX**2 + 2 * cy * MS + 2 * cz - idx1 = 2 * c * (MS**2+MS+1)
     oldway = 1
     cidx = params[0]
-    # Conjugate (Hermitian) fill inside a radius: the branch below (oldway 0) limited to the cells within
-    # sqrt(params[3]) grid cells of the grid centre; every other cell is renormalised the oldway 1 way.
-    # params = [cidx, MS, MS centre, radius^2 in grid cells^2]; a 1-element params (or radius 0) = no fill.
-    # Inside the radius a cell and its mirror become (k + conj(k_mirror)) / (knorm + knorm_mirror) and its conjugate,
-    # i.e. each sample also counts at its mirror position with the same weight. Gas image only (the dissolved
-    # image is complex); the mirror is taken about the grid centre, so the trajectory must start there.
+    # Conjugate (Hermitian) fill inside a radius, as a SECOND PASS over a k-space this function has already
+    # renormalised: params = [cidx, MS, MS centre, radius^2 in grid cells^2] with radius^2 > 0. Only the cells within
+    # the radius of the grid centre change: a cell and its mirror become
+    # (k * knorm + conj(k_mirror) * knorm_mirror) / (knorm + knorm_mirror) and its conjugate, which is the branch
+    # below (oldway 0) limited to that radius: each sample also counts at its mirror position with the same weight.
+    # A 1-element params is the plain renormalisation. Gas image only (the dissolved image is complex); the mirror
+    # is about the grid centre, so the trajectory must start there.
     fillr2 = 0
     MS = 0
     MSc = 0
@@ -68,27 +69,27 @@ def cudarenorm(params, k, knorm):
         MS = params[1]
         MSc = params[2]
         fillr2 = params[3]
+    if(fillr2 > 0):
+        for idx in range(cuda.grid(1) if usegpu else 0, cidx + 1, len(k) if usegpu else 1):
+            ix = idx // (MS * MS)
+            iy = (idx // MS) % MS
+            iz = idx % MS
+            d2 = (ix - MSc)**2 + (iy - MSc)**2 + (iz - MSc)**2
+            if(d2 > fillr2):
+                continue
+            symmidx = 2 * cidx - idx
+            den = knorm[idx] + knorm[symmidx]
+            if(den < 1E-5):
+                k[idx] = 0
+                k[symmidx] = 0
+            else:
+                symmk = k[symmidx] * knorm[symmidx]
+                thisk = (k[idx] * knorm[idx] + symmk.real - 1j * symmk.imag) / den
+                k[idx] = thisk
+                k[symmidx] = thisk.real - 1j * thisk.imag
+        return
     if(oldway):
         for idx in range(cuda.grid(1) if usegpu else 0, len(k), len(k) if usegpu else 1):
-            if(fillr2 > 0):
-                ix = idx // (MS * MS)
-                iy = (idx // MS) % MS
-                iz = idx % MS
-                d2 = (ix - MSc)**2 + (iy - MSc)**2 + (iz - MSc)**2
-                if(d2 <= fillr2):
-                    if(idx > cidx):
-                        continue   # written by the thread of the mirror cell
-                    symmidx = 2 * cidx - idx
-                    den = knorm[idx] + knorm[symmidx]
-                    if(den < 1E-5):
-                        k[idx] = 0
-                        k[symmidx] = 0
-                    else:
-                        symmk = k[symmidx]
-                        thisk = (k[idx] + symmk.real - 1j * symmk.imag) / den
-                        k[idx] = thisk
-                        k[symmidx] = thisk.real - 1j * thisk.imag
-                    continue
             k[idx] /= knorm[idx]
             # TEMPORARY KLUGE
             if(knorm[idx] < 1E-5):

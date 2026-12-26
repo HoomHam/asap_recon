@@ -315,8 +315,10 @@ class results:
         d_renormparams = cuda.to_device(np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')) if(usegpu) else np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')
         d_binarr = cuda.to_device(binarr) if(usegpu) else binarr
         # conjugate fill of the gas k-space inside g.confill cells of 1 / FOV (header knob 'confill', 0 = off):
-        # cudarenorm's Hermitian branch limited to that radius. Gas only; single channel only (per-channel data
-        # are not conjugate symmetric); needs a trajectory that starts at the grid centre (v3: 0.04 cells off).
+        # cudarenorm's Hermitian branch limited to that radius, as a second pass. Only the real gas image carries
+        # the fill; the gas magnitude / complex images and the dissolved split's lung mask use the unfilled one.
+        # Single channel only (per-channel data are not conjugate symmetric); needs a trajectory that starts at
+        # the grid centre (v3: 0.04 cells off).
         confill = float(getattr(g, 'confill', 0))
         if(confill > 0 and g_raw.nch > 1):
             print(f'dyn_recon: confill {confill:g} ignored: {g_raw.nch} channels', file=stderr)
@@ -356,6 +358,8 @@ class results:
             # for the dissolved image of the same bin (offline test of the static RBC imprint).
             rspace_cplx = np.zeros((g.nbins, g.IS, g.IS, g.IS), dtype = 'complex') \
                     if (itype == imgtype.GPDYN and g_raw.nch == 1) else None
+            rspace_nofill = np.zeros((g.nbins, g.IS, g.IS, g.IS), dtype = 'double') \
+                    if (itype == imgtype.GPDYN and fillr2 > 0) else None
             print(f'dyn_recon: reconstructing {itype.name} over {g.nbins} bins x {g_raw.nch} channels', file=stderr)
             for ich in range(0, g_raw.nch):
                 rawdata = np.ascontiguousarray(np.reshape(g_raw.getimg(itype)[:, ich, :].copy(), \
@@ -372,8 +376,7 @@ class results:
                         cudarezero[int(g.MS**3 /  threadsperblock) + 1, threadsperblock](self.d_kspace, self.d_kspacenorm)
                         cudarecon[int(len(rawdata) / threadsperblock) + 1, threadsperblock](d_reconparams, d_trajx, d_trajy, \
                                 d_trajz, d_binarr, d_rawdata, self.d_kspace, self.d_kspacenorm, d_binnorm)
-                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock]( \
-                                d_fillparams if(itype == imgtype.GPDYN and fillr2 > 0) else d_renormparams, self.d_kspace, self.d_kspacenorm)
+                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock](d_renormparams, self.d_kspace, self.d_kspacenorm)
                         kspace3d = (np.reshape(self.d_kspace.copy_to_host(), (g.MS, g.MS, g.MS), order = 'F'))
                     else:
                         barf
@@ -383,7 +386,17 @@ class results:
                     #plt.show()
                     # phase such that on-resonance components are all real, and scale by relative channel sensitivity
                     thisrspace = thisrspace[g.ISLL():g.ISUL(), g.ISLL():g.ISUL(), g.ISLL():g.ISUL()] * self.b[ich, :, :, :]
-                    rspace[ibin, :, :, :] += np.real(thisrspace) if itype == imgtype.GPDYN else thisrspace
+                    if(itype == imgtype.GPDYN and fillr2 > 0):
+                        # second pass: conjugate fill of the renormalised k-space inside the radius. The unfilled
+                        # image is kept for the dissolved split's lung mask and for the magnitude / complex outputs.
+                        rspace_nofill[ibin, :, :, :] += np.real(thisrspace)
+                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock](d_fillparams, self.d_kspace, self.d_kspacenorm)
+                        kfill3d = (np.reshape(self.d_kspace.copy_to_host(), (g.MS, g.MS, g.MS), order = 'F'))
+                        fillrspace = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(kfill3d), axes=(0, 1, 2)))
+                        fillrspace = fillrspace[g.ISLL():g.ISUL(), g.ISLL():g.ISUL(), g.ISLL():g.ISUL()] * self.b[ich, :, :, :]
+                        rspace[ibin, :, :, :] += np.real(fillrspace)
+                    else:
+                        rspace[ibin, :, :, :] += np.real(thisrspace) if itype == imgtype.GPDYN else thisrspace
                     if(rspace_mag is not None):
                         rspace_mag[ibin, :, :, :] = np.abs(thisrspace)
                     if(rspace_cplx is not None):
@@ -427,10 +440,12 @@ class results:
                                                               'mem2_ppm') if k in sfd})
                 print(f'dyn_recon: RBC/TP split basis dphi = {np.degrees(dphi):.1f} deg at k0 '
                       f'(noise gain 1/|sin| = {1 / abs(sindphi):.2f}), target RBC/TP = {target:.3f}', file=stderr)
-                noisethresh = np.mean(np.abs(self.getimg(imgtype.GPDYN)[:, 0:5, 0:5, 0:5])) * 5
+                # with a conjugate fill (confill) the mask comes from the unfilled gas image, so the split does not move
+                gasformask = self.gpdyn_nofill if(getattr(self, 'gpdyn_nofill', None) is not None) else self.getimg(imgtype.GPDYN)
+                noisethresh = np.mean(np.abs(gasformask[:, 0:5, 0:5, 0:5])) * 5
                 for ibin in range(0, g.nbins):
                     # lung mask from the gas image of the same bin
-                    mask = self.getimg(imgtype.GPDYN)[ibin, :, :, :] > noisethresh
+                    mask = gasformask[ibin, :, :, :] > noisethresh
                     nmask = int(np.sum(mask))
                     # The split is linear: with the basis above,
                     #   thisrspace = aRBC * exp(1j * dphi) + aTP
@@ -469,6 +484,7 @@ class results:
             if(itype == imgtype.GPDYN):
                 self.gpdyn_magnitude = rspace_mag
                 self.gpdyn_complex = rspace_cplx
+                self.gpdyn_nofill = rspace_nofill
             self.setimg(itype, rspace)
         if(self.deapod):
             # after BOTH image types: the dissolved split above builds its lung mask from the gas image,

@@ -199,7 +199,7 @@ def _write_results_to_mrd(g_res, header, output, nav=None):
     items = []
     # '1' = images divided by the gridding kernel's rolloff (results.deapod, 2steve/03); absent = older images
     deapod = [mrd.ArrayMetaValue.String('1' if getattr(g_res, 'deapod', False) else '0')]
-    # gas conjugate fill radius in cells of 1/FOV ('0' = none); the magnitude and complex gas images carry the same fill
+    # gas conjugate fill radius in cells of 1/FOV ('0' = none); only this image carries the fill
     confill = [mrd.ArrayMetaValue.String(f"{getattr(g_res, 'confill', 0):g}")]
     if g_res.hasimg(imgtype.GPDYN):
         items.append(mrd.StreamItem.NdArrayFloat(
