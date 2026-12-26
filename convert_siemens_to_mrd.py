@@ -217,6 +217,7 @@ def convert_siemens_to_mrd(dat_dir, output_mrd_file,
         mrd.UserParameterLongType(name='freqfilter', value=int(params.get('freqfilter', g_defaults.freqfilter))),
         mrd.UserParameterLongType(name='binpou',     value=int(params.get('binpou', g_defaults.binpou))),        # partition-of-unity bin weights
         mrd.UserParameterLongType(name='pneumoclock', value=int(params.get('pneumoclock', g_defaults.pneumoclock))),  # map pneumotach clock from MDH timestamps
+        mrd.UserParameterLongType(name='confill',    value=int(params.get('confill', 0))),                       # gas conjugate fill radius, cells of 1/FOV; 0 = off
     ]
     user.user_parameter_string = [
         mrd.UserParameterStringType(name='binning', value=params.get('binning', 'SIGNAL')),
@@ -286,12 +287,15 @@ if __name__ == '__main__':
     parser.add_argument('--pneumoclock', type=int, default=gvar.pneumoclock, help='1: map the pneumotach clock onto the gas interleaves from the MDH timestamps')
     parser.add_argument('--pneumo-offset-s', type=float, default=gvar.pneumo_offset_s, dest='pneumo_offset_s',
                         help='seconds added to the pneumotach clock before mapping (record-start offset)')
+    parser.add_argument('--confill', type=int, default=0,
+                        help='gas conjugate fill inside this many cells of 1/FOV (0 = off; single channel, v3 trajectory)')
     args = parser.parse_args()
     params = dict(MS=args.ms, IS=args.IS, nbins=args.nbins, griddx=args.griddx,
                   bindt=args.bindt, gplb=args.gplb, dplb=args.dplb,
                   freqfilter=args.freqfilter, binning=args.binning,
                   binsigma=args.binsigma, binpou=args.binpou,
-                  pneumoclock=args.pneumoclock, pneumo_offset_s=args.pneumo_offset_s)
+                  pneumoclock=args.pneumoclock, pneumo_offset_s=args.pneumo_offset_s,
+                  confill=args.confill)
     convert_siemens_to_mrd(args.input, args.output,
                             args.gp_traj, args.dp_traj,
                             pneumotach_file=args.pneumotach, killpts=2,

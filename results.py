@@ -314,6 +314,22 @@ class results:
         # send arrays to gpu. kspace arrays are already there
         d_renormparams = cuda.to_device(np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')) if(usegpu) else np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')
         d_binarr = cuda.to_device(binarr) if(usegpu) else binarr
+        # conjugate fill of the gas k-space inside g.confill cells of 1 / FOV (header knob 'confill', 0 = off):
+        # cudarenorm's Hermitian branch limited to that radius. Gas only; single channel only (per-channel data
+        # are not conjugate symmetric); needs a trajectory that starts at the grid centre (v3: 0.04 cells off).
+        confill = float(getattr(g, 'confill', 0))
+        if(confill > 0 and g_raw.nch > 1):
+            print(f'dyn_recon: confill {confill:g} ignored: {g_raw.nch} channels', file=stderr)
+            confill = 0
+        fillr2 = int(round((confill * g.MS / g.IS) ** 2))
+        if(fillr2 >= (g.get_MScenter() - 1) ** 2):
+            print(f'dyn_recon: confill {confill:g} ignored: radius reaches the grid edge', file=stderr)
+            fillr2 = 0
+        self.confill = confill if(fillr2 > 0) else 0
+        fillparams = np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1), g.MS, g.get_MScenter(), fillr2], dtype = 'int')
+        d_fillparams = cuda.to_device(fillparams) if(usegpu) else fillparams
+        if(fillr2 > 0):
+            print(f'dyn_recon: gas conjugate fill inside {confill:g} cells of 1/FOV ({np.sqrt(fillr2):.1f} grid cells)', file=stderr)
         threadsperblock = 256
         for itype in [imgtype.GPDYN, imgtype.DPDYN]:
             if(not g_raw.hasimg(itype)):
@@ -356,7 +372,8 @@ class results:
                         cudarezero[int(g.MS**3 /  threadsperblock) + 1, threadsperblock](self.d_kspace, self.d_kspacenorm)
                         cudarecon[int(len(rawdata) / threadsperblock) + 1, threadsperblock](d_reconparams, d_trajx, d_trajy, \
                                 d_trajz, d_binarr, d_rawdata, self.d_kspace, self.d_kspacenorm, d_binnorm)
-                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock](d_renormparams, self.d_kspace, self.d_kspacenorm)
+                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock]( \
+                                d_fillparams if(itype == imgtype.GPDYN and fillr2 > 0) else d_renormparams, self.d_kspace, self.d_kspacenorm)
                         kspace3d = (np.reshape(self.d_kspace.copy_to_host(), (g.MS, g.MS, g.MS), order = 'F'))
                     else:
                         barf

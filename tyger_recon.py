@@ -199,10 +199,12 @@ def _write_results_to_mrd(g_res, header, output, nav=None):
     items = []
     # '1' = images divided by the gridding kernel's rolloff (results.deapod, 2steve/03); absent = older images
     deapod = [mrd.ArrayMetaValue.String('1' if getattr(g_res, 'deapod', False) else '0')]
+    # gas conjugate fill radius in cells of 1/FOV ('0' = none); the magnitude and complex gas images carry the same fill
+    confill = [mrd.ArrayMetaValue.String(f"{getattr(g_res, 'confill', 0):g}")]
     if g_res.hasimg(imgtype.GPDYN):
         items.append(mrd.StreamItem.NdArrayFloat(
             mrd.NdArray(data=g_res.getimg(imgtype.GPDYN).astype('float32'),
-                        meta={'gas_phase_image': [mrd.ArrayMetaValue.String('1')], 'deapod': deapod})))
+                        meta={'gas_phase_image': [mrd.ArrayMetaValue.String('1')], 'deapod': deapod, 'confill': confill})))
         gmag = getattr(g_res, 'gpdyn_magnitude', None)
         if gmag is not None:
             # |F*b| per bin, single-channel only: for videos/QC. real(F*b) above stays the
@@ -306,6 +308,7 @@ def reconstruct_from_mrd(input: BinaryIO, output: BinaryIO):
     killpts = int(user_long.get('killpts', 2))
     g.binsigma = float(user_double.get('binsigma', g.binsigma))
     g.binpou = int(user_long.get('binpou', g.binpou))
+    g.confill = int(user_long.get('confill', 0))   # gas conjugate fill inside this many cells of 1/FOV; 0 = off
     meta = {'TR': user_double.get('TR', 0.0), 'TE': user_double.get('TE', 0.0),
             'DPoff': user_double.get('DPoff', 0.0), 'dtdyn': user_double.get('dtdyn', 0.0),
             'dtspec': user_double.get('dtspec', 0.0), 'numspec': int(user_long.get('numspec', 0)),
