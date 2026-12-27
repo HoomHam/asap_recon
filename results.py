@@ -31,6 +31,41 @@ def bin(val):
     bins /= len(v)
     return(bins)
 
+def gas_fill_phase(F, sigmas=(1.0, 3.0, 8.0), tau=5.0):
+    """Unit phase map that makes the gas image real before a conjugate fill: conj phase of the all-lines complex image F,
+    low-passed by 1 voxel where F is well above its noise and by 3 / 8 voxels where it is not. calcb's own map is not used for this:
+    its 4.4 voxel low-pass flattens steep phase and its polynomial replaces weak lung, and the fill then removes signal there.
+    The wider filters in weak regions keep the map from following noise, which would make background and defects positive."""
+    from scipy.ndimage import gaussian_filter
+    q = [gaussian_filter(F.real, s) + 1j * gaussian_filter(F.imag, s) for s in sigmas]
+    n = F.shape[0]
+    corners = [(slice(a, a + 12), slice(b, b + 12), slice(c, c + 12)) for a in (2, n - 14) for b in (2, n - 14) for c in (2, n - 14)]
+    out = q[-1] / np.maximum(np.abs(q[-1]), 1e-12)
+    for g in q[-2::-1]:
+        sd = np.median([np.sqrt(np.mean(np.abs(g[c])**2)) for c in corners])
+        w = np.abs(g)**4 / (np.abs(g)**4 + (tau * sd)**4)
+        out = w * g / np.maximum(np.abs(g), 1e-12) + (1 - w) * out
+        out = out / np.maximum(np.abs(out), 1e-12)
+    return np.conj(out)
+
+def conjugate_fill(rspace, knorm, bfill, crop, fillr2):
+    """Conjugate fill of one renormalised gas k-space, with the image phase taken out first.
+    rspace: complex image on the full MS^3 grid (no fill). knorm: gridding weights (MS^3, same axes as the k-space array).
+    bfill: unit phase map on the crop. A k cell inside sqrt(fillr2) grid cells becomes the knorm-weighted mean of itself and
+    the conjugate of its mirror about the grid centre. The mirror relation holds only for a real image, so the image is multiplied
+    by bfill before it goes back to k-space. Returns the real image on the crop."""
+    MS = rspace.shape[0]
+    B = np.ones(rspace.shape, dtype = 'complex64')
+    B[crop, crop, crop] = bfill
+    k = np.fft.fftshift(np.fft.ifftn(np.fft.ifftshift(rspace * B)))
+    mirror = lambda x: np.roll(np.flip(x, (0, 1, 2)), 1, (0, 1, 2))
+    n = np.where(knorm < 1E-5, 0, knorm)       # the same floor as the KLUGE in cudarenorm
+    nm = mirror(n)
+    r = np.arange(MS) - MS // 2
+    near = (r[:, None, None]**2 + r[None, :, None]**2 + r[None, None, :]**2 <= fillr2) & (n + nm > 0)
+    k = np.where(near, (k * n + np.conj(mirror(k)) * nm) / np.maximum(n + nm, 1e-12), k)
+    return np.real(np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(k)))[crop, crop, crop])
+
 class results:
     def __init__(self):
         self.all = [[], [], [], []]
@@ -120,6 +155,9 @@ class results:
             rspace = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(kspace3d), axes=(0,1,2)))
             avgnoise = np.mean(np.abs(rspace[0:10,0:10,0:10]), (0,1,2))
             self.b[ich, :, :, :] = rspace / avgnoise
+            if(g_raw.nch == 1 and getattr(g, 'confill', 0) > 0):
+                cr = slice(g.ISLL(), g.ISUL())
+                self.bfill = gas_fill_phase(rspace[cr, cr, cr] / self.rolloff(g))
         # Choose region of image to display
         self.b = np.conj(self.b[:, g.ISLL():g.ISUL(), g.ISLL():g.ISUL(), g.ISLL():g.ISUL()])
         self.bmag = np.sqrt(np.sum(np.abs(self.b)**2, 0))
@@ -315,7 +353,7 @@ class results:
         d_renormparams = cuda.to_device(np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')) if(usegpu) else np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1)], dtype = 'int')
         d_binarr = cuda.to_device(binarr) if(usegpu) else binarr
         # conjugate fill of the gas k-space inside g.confill cells of 1 / FOV (header knob 'confill', 0 = off):
-        # cudarenorm's Hermitian branch limited to that radius, as a second pass. Only the real gas image carries
+        # conjugate_fill(), after the image phase (gas_fill_phase) is taken out. Only the real gas image carries
         # the fill; the gas magnitude / complex images and the dissolved split's lung mask use the unfilled one.
         # Single channel only (per-channel data are not conjugate symmetric); needs a trajectory that starts at
         # the grid centre (v3: 0.04 cells off).
@@ -323,13 +361,18 @@ class results:
         if(confill > 0 and g_raw.nch > 1):
             print(f'dyn_recon: confill {confill:g} ignored: {g_raw.nch} channels', file=stderr)
             confill = 0
+        if(confill > 0):
+            # the mirror is about the grid centre: refuse a trajectory whose leaves start elsewhere (v2: 0.26 cells; v3: 0.04)
+            leaf0 = [np.mean(np.asarray(g_traj.gettraj(imgtype.GPDYN, d))[::g_raw.npts]) for d in (graddir.X, graddir.Y, graddir.Z)]
+            off = np.sqrt(sum((c - g.get_MScenter())**2 for c in leaf0)) * g.IS / g.MS
+            if(off > 0.15):
+                print(f'dyn_recon: confill {confill:g} ignored: leaves start {off:.2f} cells off the grid centre', file=stderr)
+                confill = 0
         fillr2 = int(round((confill * g.MS / g.IS) ** 2))
         if(fillr2 >= (g.get_MScenter() - 1) ** 2):
             print(f'dyn_recon: confill {confill:g} ignored: radius reaches the grid edge', file=stderr)
             fillr2 = 0
         self.confill = confill if(fillr2 > 0) else 0
-        fillparams = np.array([g.get_MScenter() * (g.MS**2 + g.MS + 1), g.MS, g.get_MScenter(), fillr2], dtype = 'int')
-        d_fillparams = cuda.to_device(fillparams) if(usegpu) else fillparams
         if(fillr2 > 0):
             print(f'dyn_recon: gas conjugate fill inside {confill:g} cells of 1/FOV ({np.sqrt(fillr2):.1f} grid cells)', file=stderr)
         threadsperblock = 256
@@ -385,16 +428,14 @@ class results:
                     #plt.imshow(np.angle(self.b[ich,:,50,:]))
                     #plt.show()
                     # phase such that on-resonance components are all real, and scale by relative channel sensitivity
+                    fullrspace = thisrspace
                     thisrspace = thisrspace[g.ISLL():g.ISUL(), g.ISLL():g.ISUL(), g.ISLL():g.ISUL()] * self.b[ich, :, :, :]
                     if(itype == imgtype.GPDYN and fillr2 > 0):
                         # second pass: conjugate fill of the renormalised k-space inside the radius. The unfilled
                         # image is kept for the dissolved split's lung mask and for the magnitude / complex outputs.
                         rspace_nofill[ibin, :, :, :] += np.real(thisrspace)
-                        cudarenorm[int(g.MS**3 / threadsperblock) + 1, threadsperblock](d_fillparams, self.d_kspace, self.d_kspacenorm)
-                        kfill3d = (np.reshape(self.d_kspace.copy_to_host(), (g.MS, g.MS, g.MS), order = 'F'))
-                        fillrspace = np.fft.fftshift(np.fft.fftn(np.fft.ifftshift(kfill3d), axes=(0, 1, 2)))
-                        fillrspace = fillrspace[g.ISLL():g.ISUL(), g.ISLL():g.ISUL(), g.ISLL():g.ISUL()] * self.b[ich, :, :, :]
-                        rspace[ibin, :, :, :] += np.real(fillrspace)
+                        knorm3d = np.reshape(self.d_kspacenorm.copy_to_host(), (g.MS, g.MS, g.MS), order = 'F')
+                        rspace[ibin, :, :, :] += conjugate_fill(fullrspace, knorm3d, self.bfill, slice(g.ISLL(), g.ISUL()), fillr2)
                     else:
                         rspace[ibin, :, :, :] += np.real(thisrspace) if itype == imgtype.GPDYN else thisrspace
                     if(rspace_mag is not None):
